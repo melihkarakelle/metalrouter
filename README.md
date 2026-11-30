@@ -69,6 +69,17 @@ fastroute (private board: 15 s vs 300 s), with no routing DRC errors, similar co
 - No optimiser pass: the geometry is grid 0/45/90°, with more short segments than fastroute.
 - GND is routed with tracks if it is in the DSN, like fastroute.
 
+## Acknowledgements
+
+MetalRouter was inspired by and benchmarked against **[fastroute](https://github.com/parisxmas/fastroute)** by
+Baris Akin, a fast Rust port of the [Freerouting](https://github.com/freerouting/freerouting) autorouter
+(GPL-3.0). fastroute set the bar for this project: its DSN/SES workflow with KiCad, its command-line options
+and its benchmark-driven development were the model here. All comparisons in `bench/RESULTS.md` are against
+fastroute 0.1.13.
+
+MetalRouter shares no code with fastroute or Freerouting. The grid PathFinder approach follows
+McMurchie & Ebeling, "PathFinder: A Negotiation-Based Performance-Driven Router for FPGAs" (1995).
+
 ## License
 
 MIT — see `LICENSE`.
