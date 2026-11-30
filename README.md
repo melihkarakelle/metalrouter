@@ -1,6 +1,6 @@
 # MetalRouter — PCB autorouter on the Apple GPU (prototype)
 
-A grid-based, negotiated-congestion (PathFinder) router for two-layer KiCad boards. The heavy part runs as
+A grid-based, negotiated-congestion (PathFinder) router for KiCad boards with 2–8 copper layers. The heavy part runs as
 Metal compute kernels on the Mac's GPU. It reads the same Specctra `.dsn` that fastroute/Freerouting read
 and writes a `.ses` that KiCad imports.
 
@@ -36,17 +36,20 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 1. `dsn.py` parses the DSN (structure, padstacks, images, placement incl. back side, nets, classes, fixed
    wiring) and writes the SES.
-2. `grid.py` rasterises the board on a 50 µm grid, two layers. For every net class it builds access grids:
+2. `grid.py` rasterises the board on a 50 µm grid, one plane per copper layer. For every net class it builds access grids:
    which net may put a track centre / via centre on each cell (exact distance to pad copper + clearance +
    half width, board edge, keepouts).
-3. Every net becomes MST pad-to-pad connections ("jobs"). Each job gets a bounding region around its two pads.
+   Layers of type `power` carry no tracks. A net with a DSN `plane` on such a layer (e.g. a solid GND plane on
+   In1.Cu) is not routed pad to pad: each of its pads gets a short connection that ends with a via into the
+   plane.
+3. Every other net becomes MST pad-to-pad connections ("jobs"). Each job gets a bounding region around its two pads.
 4. GPU, per iteration (`kernels.metal`):
    - `prep`: per-cell cost for each job = (1 + history) × (1 + present × number of *other* nets whose
      clearance zone covers the cell), plus via cost. Occupancy is a bitmask per cell (one bit per net), so
      a net never conflicts with itself.
    - `sweep_h` / `sweep_v`: shortest-path relaxation for all jobs at once. Rows are solved by one SIMD-group
      each as a (min,+) prefix scan; columns run 32 adjacent columns per SIMD-group with the previous row in
-     registers. 8-way moves (45°) and layer changes. Repeated until nothing improves (typically 15–35 sweeps).
+     registers. 8-way moves (45°) and layer changes through any number of layers (through vias). Repeated until nothing improves (typically 15–35 sweeps).
    - `backtrace`: walks each job back from its cheapest target cell (prefers going straight on ties).
    - `stamp`: ORs each routed net's bit into every cell within its clearance distance (trace–trace,
      trace–via, via–via thresholds per class pair).
@@ -75,7 +78,8 @@ in 25–28 s per try (fastroute 275/276 in 218 s), 182 vias vs 151, same track l
 
 ## Limits (prototype)
 
-- Two copper layers only. One width per net class, no neck-down, no diff pairs or length tuning.
+- Through vias only (no blind/buried). One width per net class, no neck-down, no diff pairs or length tuning.
+- Power layers are either a plane (one net) or empty; split planes are not supported.
 - Multi-pin nets are routed as MST pad-to-pad connections. Even after the via phases it places ~1.2× the
   vias of fastroute on the private board.
 - No optimiser pass: the geometry is grid 0/45/90°, with more short segments than fastroute.

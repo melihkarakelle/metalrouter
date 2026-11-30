@@ -49,3 +49,18 @@ private 276-connection test board, same DSN for both routers.
 Small boards with the via phases (1 try each): AltiLoc_433_LORA 60 → 52 vias (KiCad count), SkyLink_24
 139 → 131, AltiLoc_433_LORA_2Way 90 → 89. An older, harder revision of the private board: 3 tries gave 273–274/276
 with 201–253 vias. Completion on that DSN varies by seed.
+
+## 4 layers (private board, 4-layer version, 2026-11-30)
+
+Stackup: F.Cu signals | In1.Cu solid GND plane (DSN `power` layer with a GND `plane`) | In2.Cu signals | B.Cu signals.
+Same DSN for both routers. MetalRouter: 2–8 layer support, GND pads join the
+In1 plane with a via each.
+
+| router | time | connections | vias* | track length | DRC (after SES import, zones refilled) |
+|---|---|---|---|---|---|
+| fastroute 0.1.13 (`--max-time=480 --multi-start=12`) | 344 s | all | 144 | 2143 mm | 0 errors, 0 unconnected |
+| MetalRouter, 1 try | 52 s | 271/272 | 196 | 1863 mm | 0 errors, 1 unconnected |
+| MetalRouter, `--tries 3` (best: first try, 58 s) | 177 s | **272/272** | 194 | **1886 mm** | **0 errors, 0 unconnected** |
+
+\* without the 9 fixed GND vias. Tracks per layer (MetalRouter): F.Cu 1746, In1.Cu 0,
+In2.Cu 152, B.Cu 96 segments.

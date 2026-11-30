@@ -1,11 +1,19 @@
-// GPU maze router kernels (Metal). Grid layout: index = layer*HW + y*W + x.
+// GPU maze router kernels (Metal), any number of copper layers (up to MAXL).
+// Grid layout: index = layer*HW + y*W + x. Vias are through vias (all layers).
 #include <metal_stdlib>
 using namespace metal;
 
 #define INF 1e30f
 #define SQ2 1.41421356f
+#define MAXL 8
 // a relaxation counts only if it improves by more than float noise
 inline bool better(float n, float c) { return n < c - 1e-3f - c * 1e-6f; }
+
+// path / target cell entry: (layer << 29) | (gy << 16) | gx
+inline uint pcell(int l, int gx, int gy) { return ((uint)l << 29) | ((uint)gy << 16) | (uint)gx; }
+inline int pl(uint e) { return (int)(e >> 29); }
+inline int px_(uint e) { return (int)(e & 0xffff); }
+inline int py_(uint e) { return (int)((e >> 16) & 0x1fff); }
 
 struct Job {
     int x0, y0, w, h;
@@ -14,16 +22,21 @@ struct Job {
     uint poff;     // offset in path buffer
     int maxlen;
     int plen;      // output: path length (0 = failed)
+    int tlay;      // >= 0: any cell of this (plane) layer is a target
 };
 
 struct Params {
     int W, H, NW, ncls;
     float pres;     // present-congestion factor
     float viacost;
-    float dirpen;   // penalty for non-preferred direction (layer0 horizontal, layer1 vertical)
+    float dirpen;   // penalty for the non-preferred direction (even layers horizontal, odd vertical)
     int nitems;
-    float bpen;     // cost factor of the second (bottom) layer
+    float bpen;     // cost factor of tracks on layers other than the first
+    int L;          // copper layers
 };
+
+inline float hpen(int l, float dp) { return (l & 1) ? 1.0f + dp : 1.0f; }
+inline float vpen(int l, float dp) { return (l & 1) ? 1.0f : 1.0f + dp; }
 
 inline uint other_count(device const uint* m, int NW, int net) {
     uint c = 0;
@@ -35,16 +48,17 @@ inline uint other_count(device const uint* m, int NW, int net) {
     return c;
 }
 
-// cost[3][h][w] per job (c0, c1, cvia) and dist init. One SIMD-group per job row.
+// cost[L+1][h][w] per job (one per layer, then the via cost) and dist init.
+// One SIMD-group per job row.
 kernel void prep(device const Job* jobs [[buffer(0)]],
                  device const int2* rowmap [[buffer(1)]],
                  constant Params& P [[buffer(2)]],
-                 device const short* padT [[buffer(3)]],   // [cls][2][HW]
+                 device const short* padT [[buffer(3)]],   // [cls][L][HW]
                  device const short* padV [[buffer(4)]],   // [cls][HW]
-                 device const short* padIn [[buffer(5)]],  // [2][HW]
-                 device const uint* maskT [[buffer(6)]],   // [cls][2][HW][NW]
+                 device const short* padIn [[buffer(5)]],  // [L][HW]
+                 device const uint* maskT [[buffer(6)]],   // [cls][L][HW][NW]
                  device const uint* maskV [[buffer(7)]],   // [cls][HW][NW]
-                 device const float* hist [[buffer(8)]],   // [2][HW]
+                 device const float* hist [[buffer(8)]],   // [L][HW]
                  device const float* histV [[buffer(9)]],  // [HW]
                  device float* cost [[buffer(10)]],
                  device float* dist [[buffer(11)]],
@@ -58,7 +72,7 @@ kernel void prep(device const Job* jobs [[buffer(0)]],
     if (t >= nrows) return;
     int2 jr = rowmap[t];
     Job J = jobs[jr.x];
-    int y = jr.y, w = J.w, h = J.h;
+    int y = jr.y, w = J.w, h = J.h, L = P.L;
     uint HW = P.W * P.H;
     uint A = (uint)(w * h);
     int gy = J.y0 + y;
@@ -66,17 +80,17 @@ kernel void prep(device const Job* jobs [[buffer(0)]],
     for (int x = lane; x < w; x += 32) {
         int gx = J.x0 + x;
         uint gi = gy * P.W + gx;
-        uint li = J.off * 3 + y * w + x;
-        for (int l = 0; l < 2; l++) {
-            short lab = padT[(J.cls * 2 + l) * HW + gi];
+        uint li = J.off * (L + 1) + y * w + x;
+        for (int l = 0; l < L; l++) {
+            short lab = padT[(J.cls * L + l) * HW + gi];
             float c = INF;
             if (!(lab < 0 || (lab > 0 && lab != lab1))) {
-                uint o = other_count(maskT + ((J.cls * 2 + l) * HW + gi) * P.NW, P.NW, J.net);
+                uint o = other_count(maskT + ((J.cls * L + l) * HW + gi) * P.NW, P.NW, J.net);
                 c = (1.0f + hist[l * HW + gi]) * (1.0f + P.pres * (float)o) * (l ? P.bpen : 1.0f);
             }
             cost[li + l * A] = c;
             bool src = padIn[l * HW + gi] == J.src + 1;
-            dist[J.off * 2 + l * A + y * w + x] = (src && c < INF) ? 0.0f : INF;
+            dist[J.off * L + l * A + y * w + x] = (src && c < INF) ? 0.0f : INF;
         }
         short lv = padV[J.cls * HW + gi];
         float cv = INF;
@@ -84,8 +98,23 @@ kernel void prep(device const Job* jobs [[buffer(0)]],
             uint o = other_count(maskV + (J.cls * HW + gi) * P.NW, P.NW, J.net);
             cv = P.viacost * (1.0f + histV[gi]) * (1.0f + P.pres * (float)o);
         }
-        cost[li + 2 * A] = cv;
+        cost[li + L * A] = cv;
     }
+}
+
+// Through via: every layer reachable at this cell can be entered from the cheapest one.
+inline bool via_exchange(thread float* d, device const float* C, uint A, uint i, int L)
+{
+    float cv = C[L * A + i];
+    if (!(cv < INF)) return false;
+    float m = INF;
+    for (int l = 0; l < L; l++)
+        if (C[l * A + i] < INF) m = min(m, d[l]);
+    bool ch = false;
+    if (m < INF)
+        for (int l = 0; l < L; l++)
+            if (C[l * A + i] < INF && better(m + cv, d[l])) { d[l] = m + cv; ch = true; }
+    return ch;
 }
 
 // Horizontal relaxation of a whole row by one SIMD-group: the recurrence
@@ -127,23 +156,23 @@ kernel void sweep_h(device const Job* jobs [[buffer(0)]],
     if (t >= nrows) return;
     int2 jr = rowmap[t];
     Job J = jobs[jr.x];
-    int y = jr.y, w = J.w, h = J.h;
+    int y = jr.y, w = J.w, h = J.h, L = P.L;
     uint A = (uint)(w * h);
-    device float* D = dist + J.off * 2;
-    device const float* C = cost + J.off * 3;
-    float pen[2] = {1.0f, 1.0f + P.dirpen};   // horizontal: layer1 non-preferred
+    device float* D = dist + J.off * L;
+    device const float* C = cost + J.off * (L + 1);
     bool ch = false;
     int k = (int)lane;
     for (int dir = 0; dir < 2; dir++) {
-        float carry[2] = {INF, INF};
+        float carry[MAXL];
+        for (int l = 0; l < L; l++) carry[l] = INF;
         for (int base = 0; base < w; base += 32) {
             int pos = base + k;
             bool valid = pos < w;
             int x = dir == 0 ? pos : w - 1 - pos;
             int px = dir == 0 ? x - 1 : x + 1;
             uint i = valid ? (uint)(y * w + x) : 0;
-            float nd[2], cur[2];
-            for (int l = 0; l < 2; l++) {
+            float nd[MAXL], cur[MAXL];
+            for (int l = 0; l < L; l++) {
                 device float* Dl = D + l * A;
                 float c = valid ? C[l * A + i] : INF;
                 cur[l] = valid ? Dl[i] : INF;
@@ -153,20 +182,15 @@ kernel void sweep_h(device const Job* jobs [[buffer(0)]],
                     if (y > 0) v = min(v, Dl[(y - 1) * w + px] + c * SQ2);
                     if (y < h - 1) v = min(v, Dl[(y + 1) * w + px] + c * SQ2);
                 }
-                nd[l] = row_scan(v, c * pen[l], blocked, k, carry[l], valid);
+                nd[l] = row_scan(v, c * hpen(l, P.dirpen), blocked, k, carry[l], valid);
             }
             if (valid) {
-                float cv = C[2 * A + i];
-                if (cv < INF) {
-                    if (nd[1] + cv < nd[0] && C[i] < INF) nd[0] = nd[1] + cv;
-                    if (nd[0] + cv < nd[1] && C[A + i] < INF) nd[1] = nd[0] + cv;
-                }
-                for (int l = 0; l < 2; l++)
+                via_exchange(nd, C, A, i, L);
+                for (int l = 0; l < L; l++)
                     if (better(nd[l], cur[l])) { D[l * A + i] = nd[l]; ch = true; }
             }
             int last = min(31, w - 1 - base);
-            carry[0] = simd_shuffle(nd[0], (ushort)last);
-            carry[1] = simd_shuffle(nd[1], (ushort)last);
+            for (int l = 0; l < L; l++) carry[l] = simd_shuffle(nd[l], (ushort)last);
         }
     }
     if (simd_any(ch) && lane == 0) atomic_store_explicit(&changed[jr.x], 1u, memory_order_relaxed);
@@ -189,22 +213,21 @@ kernel void sweep_v(device const Job* jobs [[buffer(0)]],
     int job = simd_broadcast(jc.x, 0);
     if (job < 0) return;                       // whole group is padding
     Job J = jobs[job];
-    int x = jc.y, w = J.w, h = J.h;
+    int x = jc.y, w = J.w, h = J.h, L = P.L;
     bool valid = x >= 0;
     uint A = (uint)(w * h);
-    device float* D = dist + J.off * 2;
-    device const float* C = cost + J.off * 3;
-    float pen[2] = {1.0f + P.dirpen, 1.0f};    // vertical: layer0 non-preferred
+    device float* D = dist + J.off * L;
+    device const float* C = cost + J.off * (L + 1);
     bool ch = false;
     for (int dir = 0; dir < 2; dir++) {
         int ys = dir == 0 ? 1 : h - 2, ye = dir == 0 ? h : -1, dy = dir == 0 ? 1 : -1;
-        float prev[2];
-        for (int l = 0; l < 2; l++) prev[l] = valid ? D[l * A + (ys - dy) * w + x] : INF;
+        float prev[MAXL];
+        for (int l = 0; l < L; l++) prev[l] = valid ? D[l * A + (ys - dy) * w + x] : INF;
         for (int y = ys; y != ye; y += dy) {
             int py = y - dy;
             uint i = valid ? (uint)(y * w + x) : 0;
-            float d[2], cur[2];
-            for (int l = 0; l < 2; l++) {
+            float d[MAXL], cur[MAXL];
+            for (int l = 0; l < L; l++) {
                 float left = simd_shuffle_up(prev[l], 1);
                 float right = simd_shuffle_down(prev[l], 1);
                 if (lane == 0) left = (valid && x > 0) ? D[l * A + py * w + x - 1] : INF;
@@ -213,30 +236,24 @@ kernel void sweep_v(device const Job* jobs [[buffer(0)]],
                 cur[l] = valid ? D[l * A + i] : INF;
                 float v = cur[l];
                 if (c < INF) {
-                    float b = prev[l] + c * pen[l];
+                    float b = prev[l] + c * vpen(l, P.dirpen);
                     b = min(b, min(left, right) + c * SQ2);
                     if (better(b, v)) v = b;
                 }
                 d[l] = v;
             }
             if (valid) {
-                float cv = C[2 * A + i];
-                if (cv < INF) {
-                    if (better(d[1] + cv, d[0]) && C[i] < INF) d[0] = d[1] + cv;
-                    if (better(d[0] + cv, d[1]) && C[A + i] < INF) d[1] = d[0] + cv;
-                }
-                for (int l = 0; l < 2; l++)
+                via_exchange(d, C, A, i, L);
+                for (int l = 0; l < L; l++)
                     if (d[l] < cur[l]) { D[l * A + i] = d[l]; ch = true; }
             }
-            prev[0] = d[0];
-            prev[1] = d[1];
+            for (int l = 0; l < L; l++) prev[l] = d[l];
         }
     }
     if (simd_any(ch) && lane == 0) atomic_store_explicit(&changed[job], 1u, memory_order_relaxed);
 }
 
 // One thread per job: pick the cheapest target cell and walk back to the source.
-// path entries: (l << 31) | (gy << 16) | gx
 kernel void backtrace(device Job* jobs [[buffer(0)]],
                       constant Params& P [[buffer(2)]],
                       device const short* padIn [[buffer(5)]],
@@ -251,31 +268,34 @@ kernel void backtrace(device Job* jobs [[buffer(0)]],
     if (t >= nact) return;
     uint j = active[t];
     Job J = jobs[j];
-    int w = J.w, h = J.h;
+    int w = J.w, h = J.h, L = P.L;
     uint A = (uint)(w * h);
-    uint HW = P.W * P.H;
-    device const float* D = dist + J.off * 2;
-    device const float* C = cost + J.off * 3;
+    device const float* D = dist + J.off * L;
+    device const float* C = cost + J.off * (L + 1);
     float best = INF; int bl = 0, bx = 0, by = 0;
     uint t0 = toff[j], t1 = toff[j + 1];   // per-job target cells (pads and/or own-net tree)
     for (uint q = t0; q < t1; q++) {
         uint e = tcells[q];
-        int l = e >> 31, gx = e & 0xffff, gy = (e >> 16) & 0x7fff;
-        int x = gx - J.x0, y = gy - J.y0;
+        int l = pl(e), x = px_(e) - J.x0, y = py_(e) - J.y0;
         if (x < 0 || y < 0 || x >= w || y >= h) continue;
         float v = D[l * A + y * w + x];
         if (v < best) { best = v; bl = l; bx = x; by = y; }
     }
+    if (J.tlay >= 0)                         // plane connection: any cell of the plane layer
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                float v = D[J.tlay * A + y * w + x];
+                if (v < best) { best = v; bl = J.tlay; bx = x; by = y; }
+            }
     if (best >= INF) { jobs[j].plen = 0; return; }
     int l = bl, x = bx, y = by, n = 0, pdx = 0, pdy = 0;
     device uint* out = path + J.poff;
     while (n < J.maxlen) {
-        out[n++] = ((uint)l << 31) | ((uint)(J.y0 + y) << 16) | (uint)(J.x0 + x);
+        out[n++] = pcell(l, J.x0 + x, J.y0 + y);
         float cur = D[l * A + y * w + x];
         if (cur <= 0.0f) break;
         float c = C[l * A + y * w + x];
-        float hp = l == 0 ? 1.0f : 1.0f + P.dirpen;
-        float vp = l == 0 ? 1.0f + P.dirpen : 1.0f;
+        float hp = hpen(l, P.dirpen), vp = vpen(l, P.dirpen);
         float bv = INF; int nl = l, nx = x, ny = y;
         float tol = 1e-3f + cur * 1e-5f;
         // keep going straight on (near-)ties: avoids staircases among equal-cost octile paths
@@ -296,11 +316,13 @@ kernel void backtrace(device Job* jobs [[buffer(0)]],
                 float v = D[l * A + qy * w + qx] + c * step;
                 if (v < bv) { bv = v; nx = qx; ny = qy; nl = l; }
             }
-        float cv = C[2 * A + y * w + x];
-        if (cv < INF) {
-            float v = D[(1 - l) * A + y * w + x] + cv;
-            if (v < bv) { bv = v; nx = x; ny = y; nl = 1 - l; }
-        }
+        float cv = C[L * A + y * w + x];
+        if (cv < INF)
+            for (int m = 0; m < L; m++) {
+                if (m == l || !(C[m * A + y * w + x] < INF)) continue;
+                float v = D[m * A + y * w + x] + cv;
+                if (v < bv) { bv = v; nx = x; ny = y; nl = m; }
+            }
         if (!(D[nl * A + ny * w + nx] < cur)) { n = 0; break; }   // no progress: failed
         if (nl == l) { pdx = nx - x; pdy = ny - y; } else { pdx = 0; pdy = 0; }
         l = nl; x = nx; y = ny;
@@ -318,7 +340,7 @@ kernel void clear_bits(device uint* m [[buffer(6)]], device const uint* keep [[b
     m[t] &= keep[t % P.NW];
 }
 
-// Items: x | y<<16, meta = net | ocls<<16 | layer<<24 | isvia<<25.
+// Items: x | y<<16, meta = net | ocls<<16 | layer<<24 (3 bits) | isvia<<27.
 // thr: [4][ncls][ncls] squared radii in cells: TT, TV (trace cand vs via), VT (via cand vs trace), VV
 kernel void stamp(device const uint* items [[buffer(17)]],
                   device const uint* meta [[buffer(18)]],
@@ -333,8 +355,8 @@ kernel void stamp(device const uint* items [[buffer(17)]],
     if (t >= (uint)P.nitems || c >= P.ncls) return;
     uint it = items[t], mt = meta[t];
     int gx = it & 0xffff, gy = it >> 16;
-    int net = mt & 0xffff, o = (mt >> 16) & 0xff, l = (mt >> 24) & 1, isvia = (mt >> 25) & 1;
-    int nc = P.ncls;
+    int net = mt & 0xffff, o = (mt >> 16) & 0xff, l = (mt >> 24) & 7, isvia = (mt >> 27) & 1;
+    int nc = P.ncls, L = P.L;
     uint HW = P.W * P.H;
     float rT = isvia ? thr[(1 * nc + c) * nc + o] : thr[(0 * nc + c) * nc + o];
     float rV = isvia ? thr[(3 * nc + c) * nc + o] : thr[(2 * nc + c) * nc + o];
@@ -352,10 +374,12 @@ kernel void stamp(device const uint* items [[buffer(17)]],
             uint gi = y * P.W + x;
             if (d2 < rT) {
                 if (isvia) {
-                    atomic_fetch_or_explicit(&maskT[((c * 2 + 0) * HW + gi) * P.NW + wd], bit, memory_order_relaxed);
-                    atomic_fetch_or_explicit(&maskT[((c * 2 + 1) * HW + gi) * P.NW + wd], bit, memory_order_relaxed);
+                    for (int m = 0; m < L; m++)
+                        atomic_fetch_or_explicit(&maskT[((c * L + m) * HW + gi) * P.NW + wd], bit,
+                                                 memory_order_relaxed);
                 } else {
-                    atomic_fetch_or_explicit(&maskT[((c * 2 + l) * HW + gi) * P.NW + wd], bit, memory_order_relaxed);
+                    atomic_fetch_or_explicit(&maskT[((c * L + l) * HW + gi) * P.NW + wd], bit,
+                                             memory_order_relaxed);
                 }
             }
             if (d2 < rV)
@@ -376,9 +400,9 @@ kernel void conflicts(device const uint* items [[buffer(17)]],
     if (t >= (uint)P.nitems) return;
     uint it = items[t], mt = meta[t];
     int gx = it & 0xffff, gy = it >> 16;
-    int net = mt & 0xffff, c = (mt >> 16) & 0xff, l = (mt >> 24) & 1, isvia = (mt >> 25) & 1;
+    int net = mt & 0xffff, c = (mt >> 16) & 0xff, l = (mt >> 24) & 7, isvia = (mt >> 27) & 1;
     uint HW = P.W * P.H, gi = gy * P.W + gx;
     uint o = isvia ? other_count(maskV + (c * HW + gi) * P.NW, P.NW, net)
-                   : other_count(maskT + ((c * 2 + l) * HW + gi) * P.NW, P.NW, net);
+                   : other_count(maskT + ((c * P.L + l) * HW + gi) * P.NW, P.NW, net);
     flag[t] = o;
 }

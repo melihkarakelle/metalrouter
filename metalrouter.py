@@ -22,7 +22,7 @@ SIMD_PER_ROW = ('prep', 'sweep_h')
 LEVELS = 4          # Steiner levels above the seed connection
 JOB_DT = np.dtype([('x0', '<i4'), ('y0', '<i4'), ('w', '<i4'), ('h', '<i4'), ('net', '<i4'),
                    ('cls', '<i4'), ('src', '<i4'), ('dst', '<i4'), ('off', '<u4'),
-                   ('poff', '<u4'), ('maxlen', '<i4'), ('plen', '<i4')])
+                   ('poff', '<u4'), ('maxlen', '<i4'), ('plen', '<i4'), ('tlay', '<i4')])
 
 
 class GPU:
@@ -114,16 +114,18 @@ class Router:
         self.W, self.H = g.W, g.H
         self.HW = g.W * g.H
         self.C = g.ncls
+        self.L = g.L
         self.NW = (len(d.nets) + 32) // 32
         gpu = self.gpu
         self.b_padT, v = gpu.buf('padT', g.padT.nbytes, np.int16); v[:] = g.padT.ravel()
         self.b_padV, v = gpu.buf('padV', g.padV.nbytes, np.int16); v[:] = g.padV.ravel()
         self.b_padIn, v = gpu.buf('padIn', g.padIn.nbytes, np.int16); v[:] = g.padIn.ravel()
-        self.b_maskT, self.maskT = gpu.buf('maskT', self.C * 2 * self.HW * self.NW * 4, np.uint32)
+        self.b_maskT, self.maskT = gpu.buf('maskT', self.C * self.L * self.HW * self.NW * 4,
+                                           np.uint32)
         self.b_maskV, self.maskV = gpu.buf('maskV', self.C * self.HW * self.NW * 4, np.uint32)
         self.maskT[:] = 0
         self.maskV[:] = 0
-        self.b_hist, self.hist = gpu.buf('hist', 2 * self.HW * 4, np.float32)
+        self.b_hist, self.hist = gpu.buf('hist', self.L * self.HW * 4, np.float32)
         self.b_histV, self.histV = gpu.buf('histV', self.HW * 4, np.float32)
         self.hist[:] = 0
         self.histV[:] = 0
@@ -155,7 +157,7 @@ class Router:
                 c = c[(lab == 0) | (lab == p.net + 1)]
             else:
                 c = c[:0]
-            lists.append((c[:, 0].astype(np.uint32) << 31) | (c[:, 1].astype(np.uint32) << 16)
+            lists.append((c[:, 0].astype(np.uint32) << 29) | (c[:, 1].astype(np.uint32) << 16)
                          | c[:, 2].astype(np.uint32))
         self.tlists = lists
         toff = np.r_[0, np.cumsum([len(x) for x in lists])].astype(np.uint32)
@@ -174,6 +176,16 @@ class Router:
                 bynet.setdefault(p.net, []).append(pi)
         self.no_terminal = []
         for net, pis in sorted(bynet.items()):
+            pla = g.plane_layer.get(net)
+            if pla is not None:
+                # plane net: every pad not already on the plane layer drops a via into it
+                for pi in pis:
+                    if self.tcount[pi] == 0:
+                        self.no_terminal.append((d.pads[pi].ref, d.pads[pi].pin, d.nets[net]))
+                    elif d.layers[pla] not in d.pads[pi].layers:
+                        jobs.append(dict(net=net, cls=d.net_class[net], src=pi, dst=pi, margin=30,
+                                         stuck=0, level=0, tlay=pla))
+                continue
             # pads without a reachable terminal cell cannot be routed
             ok = []
             for pi in pis:
@@ -188,7 +200,7 @@ class Router:
                 L = math.hypot(pts[a][0] - pts[b][0], pts[a][1] - pts[b][1]) / g.pitch
                 m = int(min(60, max(16, 0.3 * L)))
                 return dict(net=net, cls=d.net_class[net], src=ok[a], dst=ok[b], margin=m,
-                            stuck=0, level=level)
+                            stuck=0, level=level, tlay=-1)
             if not self.steiner or len(ok) < 3:
                 jobs += [job(a, b, 0) for a, b in edges]
                 continue
@@ -218,8 +230,8 @@ class Router:
         self.margin0 = [j['margin'] for j in jobs]
         self.paths = [None] * len(jobs)     # np.uint32 path entries
         self.items = [None] * len(jobs)     # (items, meta)
-        self.log(f'{len(jobs)} connections in {len(bynet)} nets, grid {g.W}x{g.H}x2 '
-                 f'({self.HW * 2 / 1e6:.2f} M cells), grid build {self.t_grid:.2f} s')
+        self.log(f'{len(jobs)} connections in {len(bynet)} nets, grid {g.W}x{g.H}x{g.L} '
+                 f'({self.HW * g.L / 1e6:.2f} M cells), grid build {self.t_grid:.2f} s')
         if self.no_terminal:
             self.log(f'pads without a free terminal cell: {self.no_terminal}')
 
@@ -235,8 +247,8 @@ class Router:
         return x0, y0, x1 - x0 + 1, y1 - y0 + 1
 
     def _params(self, pres, viacost, dirpen, nitems=0):
-        return struct.pack('<4i3fif', self.W, self.H, self.NW, self.C, pres, viacost, dirpen,
-                           nitems, self.bpen)
+        return struct.pack('<4i3fifi', self.W, self.H, self.NW, self.C, pres, viacost, dirpen,
+                           nitems, self.bpen, self.L)
 
     def route_batch(self, act, pres, viacost, dirpen):
         """Shortest paths for the jobs in `act` against the current congestion masks."""
@@ -249,7 +261,7 @@ class Router:
         d = self.d
         for k, ji in enumerate(act):
             j = self.jobs[ji]
-            cells = [self.tlists[j['dst']]]
+            cells = [self.tlists[j['dst']] if j['tlay'] < 0 else np.zeros(0, np.uint32)]
             if self.steiner:
                 for jj in self.net_jobs[j['net']]:
                     o = self.jobs[jj]
@@ -258,7 +270,8 @@ class Router:
             tgt.append(np.concatenate(cells))
             x0, y0, w, h = self._region(j)
             ml = 6 * (w + h) + 64
-            J[k] = (x0, y0, w, h, j['net'], j['cls'], j['src'], j['dst'], off, poff, ml, 0)
+            J[k] = (x0, y0, w, h, j['net'], j['cls'], j['src'], j['dst'], off, poff, ml, 0,
+                    j['tlay'])
             rows.append(np.stack([np.full(h, k), np.arange(h)], 1))
             wp = (w + 31) // 32 * 32       # pad so SIMD-groups never straddle jobs
             cx = np.full(wp, -1)
@@ -275,8 +288,8 @@ class Router:
         cols = np.concatenate(cols).astype(np.int32)
         b_rows, vr = gpu.buf('rows', rows.nbytes, np.int32); vr[:] = rows.ravel()
         b_cols, vc = gpu.buf('cols', cols.nbytes, np.int32); vc[:] = cols.ravel()
-        b_cost, _ = gpu.buf('cost', off * 3 * 4, np.float32)
-        b_dist, _ = gpu.buf('dist', off * 2 * 4, np.float32)
+        b_cost, _ = gpu.buf('cost', off * (self.L + 1) * 4, np.float32)
+        b_dist, _ = gpu.buf('dist', off * self.L * 4, np.float32)
         b_path, vpath = gpu.buf('path', poff * 4, np.uint32)
         b_ch, vch = gpu.buf('changed', n * 4, np.uint32)
         b_act, va = gpu.buf('active', n * 4, np.uint32); va[:] = np.arange(n)
@@ -321,7 +334,7 @@ class Router:
     def _nvias(p):
         if p is None:
             return 0
-        l = p >> 31
+        l = p >> 29
         return int((l[1:] != l[:-1]).sum())
 
     def _add_history(self, items, meta, bad, hfac):
@@ -329,8 +342,8 @@ class Router:
             return
         xs = (items[bad] & 0xffff).astype(np.int64)
         ys = (items[bad] >> 16).astype(np.int64)
-        ls = ((meta[bad] >> 24) & 1).astype(np.int64)
-        isv = ((meta[bad] >> 25) & 1).astype(bool)
+        ls = ((meta[bad] >> 24) & 7).astype(np.int64)
+        isv = ((meta[bad] >> 27) & 1).astype(bool)
         np.add.at(self.hist, ls[~isv] * self.HW + ys[~isv] * self.W + xs[~isv], hfac)
         np.add.at(self.histV, ys[isv] * self.W + xs[isv], hfac)
 
@@ -341,13 +354,13 @@ class Router:
         if bad.any():
             xs = (items[bad] & 0xffff).astype(np.int64)
             ys = (items[bad] >> 16).astype(np.int64)
-            ls = ((meta[bad] >> 24) & 1).astype(np.int64)
-            isv = ((meta[bad] >> 25) & 1).astype(bool)
+            ls = ((meta[bad] >> 24) & 7).astype(np.int64)
+            isv = ((meta[bad] >> 27) & 1).astype(bool)
             net = (meta[bad] & 0xffff).astype(np.int64)
             c = ((meta[bad] >> 16) & 0xff).astype(np.int64)
             gi = ys * self.W + xs
             base = np.where(isv, (c * self.HW + gi) * self.NW,
-                            ((c * 2 + ls) * self.HW + gi) * self.NW)
+                            ((c * self.L + ls) * self.HW + gi) * self.NW)
             for k in range(self.NW):
                 words = np.where(isv, self.maskV[np.where(isv, base + k, 0)],
                                  self.maskT[np.where(isv, 0, base + k)])
@@ -505,7 +518,7 @@ class Router:
         and conflicts with nothing; otherwise restore the old one."""
         def length(p):
             x = (p & 0xffff).astype(float)
-            y = ((p >> 16) & 0x7fff).astype(float)
+            y = ((p >> 16) & 0x1fff).astype(float)
             return float(np.hypot(np.diff(x), np.diff(y)).sum()) + 1.0
         before = sum(self._nvias(p) for p in self.paths)
         for vc in costs:
@@ -543,10 +556,10 @@ class Router:
             changed = False
             for ji in self.net_jobs[net]:
                 p = self.paths[ji]
-                if p is None:
+                if p is None or self.jobs[ji]['tlay'] >= 0:
                     continue
                 e = int(p[0])
-                l, x, y = e >> 31, e & 0xffff, (e >> 16) & 0x7fff
+                l, x, y = e >> 29, e & 0xffff, (e >> 16) & 0x1fff
                 if int(g.padIn[l, y, x]) - 1 == self.jobs[ji]['dst']:
                     continue
                 lv = self.jobs[ji]['level']
@@ -582,15 +595,15 @@ class Router:
         j = self.jobs[ji]
         if p is None:
             return np.zeros(0, np.uint32), np.zeros(0, np.uint32)
-        l = (p >> 31).astype(np.uint32)
-        xy = p & 0x7fffffff
+        l = (p >> 29).astype(np.uint32)
+        xy = p & 0x1fffffff
         base = np.uint32(j['net'] | (j['cls'] << 16))
         items = [xy]
         meta = [base | (l << 24)]
         sw = np.nonzero(l[1:] != l[:-1])[0]
         if len(sw):
             items.append(xy[sw])
-            meta.append(np.full(len(sw), base | (1 << 25), np.uint32))
+            meta.append(np.full(len(sw), base | (1 << 27), np.uint32))
         return np.concatenate(items).astype(np.uint32), np.concatenate(meta).astype(np.uint32)
 
     def restamp(self, nets):
@@ -714,9 +727,9 @@ class Router:
                 continue
             j = self.jobs[ji]
             cl = d.classes[j['cls']]
-            l = (p >> 31).astype(int)
+            l = (p >> 29).astype(int)
             x = (p & 0xffff).astype(int)
-            y = ((p >> 16) & 0x7fff).astype(int)
+            y = ((p >> 16) & 0x1fff).astype(int)
             wires, vias = routes.setdefault(j['net'], ([], []))
             # split into layer runs; path goes from dst terminal to src terminal
             starts = np.r_[0, np.nonzero(l[1:] != l[:-1])[0] + 1]

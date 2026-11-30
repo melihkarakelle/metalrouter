@@ -119,6 +119,12 @@ def load(path):
     d.res = float(res[2])
     st = kid(root, 'structure')
     d.layers = [l[1] for l in kids(st, 'layer')]
+    d.layer_types = []
+    for l in kids(st, 'layer'):
+        t = kid(l, 'type')
+        d.layer_types.append(t[1] if t else 'signal')
+    d.plane_nodes = [(p[1], parse_shape(p[2])) for p in kids(st, 'plane')
+                     if len(p) > 2 and isinstance(p[2], list)]
     d.boundary = []
     for b in kids(st, 'boundary'):
         for p in b[1:]:
@@ -172,6 +178,8 @@ def load(path):
         for p in pins:
             net_of_pin[p] = len(d.nets) - 1
     d.net_index = {n: i for i, n in enumerate(d.nets)}
+    # planes: (net index, layer name, outline shape)
+    d.planes = [(d.net_index.get(n, -1), sh.layer, sh) for n, sh in d.plane_nodes]
     d.classes = []
     d.net_class = [0] * len(d.nets)
     for c in kids(netw, 'class'):

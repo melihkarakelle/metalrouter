@@ -65,7 +65,7 @@ class Grid:
         self.W = int(math.ceil((max(bx) - self.x0) / p))
         self.H = int(math.ceil((max(by) - self.y0) / p))
         self.L = len(d.layers)
-        assert self.L == 2, 'prototype: 2 copper layers'
+        assert 1 <= self.L <= 8, 'up to 8 copper layers'
         self.layer_idx = {n: i for i, n in enumerate(d.layers)}
         self.ncls = len(d.classes)
         self._build()
@@ -102,9 +102,10 @@ class Grid:
     def _build(self):
         d, H, W, C = self.d, self.H, self.W, self.ncls
         cls = d.classes
-        self.padT = np.zeros((C, 2, H, W), np.int16)
+        L = self.L
+        self.padT = np.zeros((C, L, H, W), np.int16)
         self.padV = np.zeros((C, H, W), np.int16)
-        self.padIn = np.zeros((2, H, W), np.int16)
+        self.padIn = np.zeros((L, H, W), np.int16)
         maxgrow = max(c['clearance'] + max(c['width'] / 2, c['via_r']) for c in cls) + MARGIN
 
         # pads
@@ -139,7 +140,7 @@ class Grid:
                 continue
             sl, X, Y = win
             dist = shape_dist(k, X, Y)
-            ls = [self.layer_idx[k.layer]] if k.layer in self.layer_idx else [0, 1]
+            ls = [self.layer_idx[k.layer]] if k.layer in self.layer_idx else list(range(self.L))
             for c, cc in enumerate(cls):
                 for l in ls:
                     self._stamp(self.padT[c, l], sl, dist < cc['width'] / 2 + MARGIN, -1)
@@ -153,9 +154,29 @@ class Grid:
         bd = shape_dist(type('S', (), {'kind': 'poly', 'points': d.boundary})(), X, Y)
         # bd <= 0 inside the outline; distance to edge = -bd
         for c, cc in enumerate(cls):
-            for l in range(2):
+            for l in range(L):
                 self.padT[c, l][-bd < edge + cc['width'] / 2 + MARGIN] = -1
             self.padV[c][-bd < edge + cc['via_r'] + MARGIN] = -1
+
+        # power layers: no tracks; a plane net reaches its plane with vias (plane jobs)
+        self.plane_layer = {}           # net -> layer index
+        for net, lname, sh in getattr(d, 'planes', []):
+            if lname in self.layer_idx and net >= 0:
+                self.plane_layer[net] = self.layer_idx[lname]
+        for l, lt in enumerate(getattr(d, 'layer_types', ['signal'] * L)):
+            planes = [(n, sh) for n, ln, sh in getattr(d, 'planes', [])
+                      if ln == d.layers[l] and n >= 0]
+            if lt != 'power' and not planes:
+                continue
+            for c in range(C):
+                t = self.padT[c, l]
+                if planes and lt == 'power':
+                    n, sh = planes[0]
+                    inside = shape_dist(sh, X, Y) <= 0
+                    lab = n + 1
+                    self.padT[c, l] = np.where(inside & ((t == 0) | (t == lab)), lab, -1)
+                elif lt == 'power':
+                    self.padT[c, l] = -1
 
     def stats(self):
         return dict(W=self.W, H=self.H, cells=self.W * self.H * 2,
