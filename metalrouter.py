@@ -102,9 +102,10 @@ def mst_edges(pts):
 
 
 class Router:
-    def __init__(self, d, pitch=50.0, log=print, steiner=False):
+    def __init__(self, d, pitch=50.0, log=print, steiner=False, plane_share=4000.0):
         self.d, self.log = d, log
         self.steiner = steiner
+        self.plane_share = plane_share   # um; 0 = every plane pad gets its own via
         self.bpen = 1.0
         self.finish_iters, self.finish_stall = 40, 15
         t = time.time()
@@ -170,6 +171,7 @@ class Router:
     def _make_jobs(self):
         d, g = self.d, self.g
         jobs = []
+        self.plane_conn = {}
         bynet = {}
         for pi, p in enumerate(d.pads):
             if p.net >= 0 and p.ref not in ('VIA', 'WIRE'):
@@ -178,13 +180,40 @@ class Router:
         for net, pis in sorted(bynet.items()):
             pla = g.plane_layer.get(net)
             if pla is not None:
-                # plane net: every pad not already on the plane layer drops a via into it
-                for pi in pis:
+                # plane net: every pad not already on the plane layer reaches it with a via.
+                # Level 0 = pads spread at least plane_share um apart (own via); level 1 pads may
+                # instead join a level-0 pad/track, a fixed via or a pad that is on the plane.
+                conn = [self.tlists[pi] for pi in pis if d.layers[pla] in d.pads[pi].layers]
+                for p in d.pads:
+                    if p.ref == 'VIA' and p.net == net:
+                        i, jy = g.to_cell(p.x, p.y)
+                        conn.append(np.array([(l << 29) | (jy << 16) | i for l in range(g.L)],
+                                             np.uint32))
+                self.plane_conn[net] = np.concatenate(conn) if conn else np.zeros(0, np.uint32)
+                lead = []
+                for pi in sorted(pis, key=lambda q: (d.pads[q].y, d.pads[q].x)):
                     if self.tcount[pi] == 0:
                         self.no_terminal.append((d.pads[pi].ref, d.pads[pi].pin, d.nets[net]))
-                    elif d.layers[pla] not in d.pads[pi].layers:
-                        jobs.append(dict(net=net, cls=d.net_class[net], src=pi, dst=pi, margin=30,
-                                         stuck=0, level=0, tlay=pla))
+                        continue
+                    if d.layers[pla] in d.pads[pi].layers:
+                        continue
+                    pp = (d.pads[pi].x, d.pads[pi].y)
+                    # hierarchy: leaders >= 2.4 R apart, then >= 1.2 R apart, the rest join them
+                    level = 0
+                    if self.plane_share > 0:
+                        for level, T in enumerate((2.4 * self.plane_share,
+                                                   1.2 * self.plane_share, 0.0)):
+                            if not any(math.dist(pp, (d.pads[q].x, d.pads[q].y)) < T
+                                       for q, lq in lead if lq <= level):
+                                break
+                    lead.append((pi, level))
+                    # the search region spans the nearest pad of a lower level (dst is used for
+                    # the region only; the targets are the plane, that pad and its track)
+                    up = [q for q, lq in lead if lq < level]
+                    dst = min(up, key=lambda q: math.dist(pp, (d.pads[q].x, d.pads[q].y))) \
+                        if up else pi
+                    jobs.append(dict(net=net, cls=d.net_class[net], src=pi, dst=dst, margin=30,
+                                     stuck=0, level=level, tlay=pla))
                 continue
             # pads without a reachable terminal cell cannot be routed
             ok = []
@@ -261,8 +290,14 @@ class Router:
         d = self.d
         for k, ji in enumerate(act):
             j = self.jobs[ji]
-            cells = [self.tlists[j['dst']] if j['tlay'] < 0 else np.zeros(0, np.uint32)]
-            if self.steiner:
+            cells = [self.tlists[j['dst']] if j['tlay'] < 0 else
+                     self.plane_conn.get(j['net'], np.zeros(0, np.uint32))]
+            if j['tlay'] >= 0 and j['level'] > 0:
+                for jj in self.net_jobs[j['net']]:
+                    o = self.jobs[jj]
+                    if o['level'] < j['level'] and self.paths[jj] is not None:
+                        cells += [self.paths[jj], self.tlists[o['src']]]
+            elif self.steiner:
                 for jj in self.net_jobs[j['net']]:
                     o = self.jobs[jj]
                     if o['level'] < j['level'] and self.paths[jj] is not None:
@@ -556,15 +591,24 @@ class Router:
             changed = False
             for ji in self.net_jobs[net]:
                 p = self.paths[ji]
-                if p is None or self.jobs[ji]['tlay'] >= 0:
+                if p is None:
                     continue
+                j = self.jobs[ji]
                 e = int(p[0])
                 l, x, y = e >> 29, e & 0xffff, (e >> 16) & 0x1fff
-                if int(g.padIn[l, y, x]) - 1 == self.jobs[ji]['dst']:
-                    continue
-                lv = self.jobs[ji]['level']
-                ok = any(self.paths[o] is not None and self.jobs[o]['level'] < lv and
-                         np.any(self.paths[o] == p[0]) for o in self.net_jobs[net])
+                lv = j['level']
+                if j['tlay'] >= 0:
+                    if l == j['tlay'] or np.any(self.plane_conn.get(net, np.zeros(0)) == p[0]):
+                        continue
+                    ok = any(self.paths[o] is not None and self.jobs[o]['level'] < lv and
+                             (np.any(self.paths[o] == p[0]) or
+                              int(g.padIn[l, y, x]) - 1 == self.jobs[o]['src'])
+                             for o in self.net_jobs[net])
+                else:
+                    if int(g.padIn[l, y, x]) - 1 == j['dst']:
+                        continue
+                    ok = any(self.paths[o] is not None and self.jobs[o]['level'] < lv and
+                             np.any(self.paths[o] == p[0]) for o in self.net_jobs[net])
                 if not ok:
                     self.paths[ji] = None
                     self.items[ji] = self._items_of(ji)
@@ -780,6 +824,8 @@ def main():
     ap.add_argument('--edge-clearance', type=float, default=200.0, help='um')
     ap.add_argument('--max-time', type=float, default=300)
     ap.add_argument('--seed', type=int, default=1)
+    ap.add_argument('--plane-share', type=float, default=4000.0,
+                    help='um: plane-net pads closer than this may share a via (0 = one via per pad)')
     ap.add_argument('--tries', type=int, default=1,
                     help='route N times with seeds seed..seed+N-1 and keep the best result')
     ap.add_argument('--bottom-cost', type=float, default=1.0,
@@ -792,7 +838,7 @@ def main():
     t0 = time.time()
     d = dsnmod.load(a.de)
     d.edge_clearance = a.edge_clearance
-    r = Router(d, a.pitch, steiner=a.steiner)
+    r = Router(d, a.pitch, steiner=a.steiner, plane_share=a.plane_share)
     r.bpen = a.bottom_cost
     best = None
     for t in range(a.tries):

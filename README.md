@@ -27,6 +27,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
   count vary from run to run) and keeps the best result: fewest unrouted, then fewest vias. Each try is
   ~25–40 s on a 276-connection board.
 - `--via-cost` (default 200, in grid cells ≈ 10 mm of track). `--no-via-opt` skips the via phases below.
+- `--plane-share R` (µm, default 4000): spacing of the plane-via hierarchy above. 0 = one via per pad.
 - `--steiner` (experimental, off): a connection may end on a lower-level track of its own net.
 - Export the DSN / import the SES with pcbnew as for fastroute. **The SES import replaces every track and via
   on the board**; fixed wiring from the DSN (e.g. GND thermal vias) is written back into the SES so it survives.
@@ -40,8 +41,9 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
    which net may put a track centre / via centre on each cell (exact distance to pad copper + clearance +
    half width, board edge, keepouts).
    Layers of type `power` carry no tracks. A net with a DSN `plane` on such a layer (e.g. a solid GND plane on
-   In1.Cu) is not routed pad to pad: each of its pads gets a short connection that ends with a via into the
-   plane.
+   In1.Cu) is not routed pad to pad: its pads reach the plane in three levels. Leaders (≥ 2.4 R apart) drop
+   their own via; the next level (≥ 1.2 R apart) and then the rest may instead join a lower-level pad, its
+   track, a fixed via or a pad that already sits on the plane, whichever is cheaper. This shares vias.
 3. Every other net becomes MST pad-to-pad connections ("jobs"). Each job gets a bounding region around its two pads.
 4. GPU, per iteration (`kernels.metal`):
    - `prep`: per-cell cost for each job = (1 + history) × (1 + present × number of *other* nets whose

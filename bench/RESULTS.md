@@ -61,6 +61,10 @@ In1 plane with a via each.
 | fastroute 0.1.13 (`--max-time=480 --multi-start=12`) | 344 s | all | 144 | 2143 mm | 0 errors, 0 unconnected |
 | MetalRouter, 1 try | 52 s | 271/272 | 196 | 1863 mm | 0 errors, 1 unconnected |
 | MetalRouter, `--tries 3` (best: first try, 58 s) | 177 s | **272/272** | 194 | **1886 mm** | **0 errors, 0 unconnected** |
+| MetalRouter + shared GND plane vias (`--plane-share 4000`, `--tries 3`) | 152 s (44–59 s per try) | **272/272** (all 3) | **149** (163, 172) | 2167 mm | **0 errors, 0 unconnected** |
 
 \* without the 9 fixed GND vias. Tracks per layer (MetalRouter): F.Cu 1746, In1.Cu 0,
 In2.Cu 152, B.Cu 96 segments.
+
+The difference in vias was all GND: signal vias were about equal (≈125 both), but MetalRouter gave every GND pad its
+own via into In1 (69 vs fastroute's 20). With the shared plane vias it uses ≈ 21–30 GND vias.
