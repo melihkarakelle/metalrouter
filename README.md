@@ -18,12 +18,16 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ## Use
 
 ```bash
-.venv/bin/python metalrouter.py -de board.dsn -do board.ses --edge-clearance 200 \
-    --via-cost 80 --dir-penalty 0.3 --report r.json
+.venv/bin/python metalrouter.py -de board.dsn -do board.ses --edge-clearance 200 --tries 3 --report r.json
 ```
 
 - `--edge-clearance` is KiCad's `min_copper_edge_clearance` in µm (the DSN doesn't carry it).
 - `--pitch` grid pitch in µm (default 50). Pads don't have to sit on the grid.
+- `--tries N` routes N times with different seeds (the GPU sweeps are not deterministic, completion and via
+  count vary from run to run) and keeps the best result: fewest unrouted, then fewest vias. Each try is
+  ~25–40 s on a 276-connection board.
+- `--via-cost` (default 200, in grid cells ≈ 10 mm of track). `--no-via-opt` skips the via phases below.
+- `--steiner` (experimental, off): a connection may end on a lower-level track of its own net.
 - Export the DSN / import the SES with pcbnew as for fastroute. **The SES import replaces every track and via
   on the board**; fixed wiring from the DSN (e.g. GND thermal vias) is written back into the SES so it survives.
 
@@ -50,6 +54,13 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 5. Host loop (PathFinder): add history cost on conflict cells, raise the present factor, reroute only one net
    of each conflicting pair. It stops when there are no conflicts or progress stalls. Leftover conflicts are
    dropped greedily, and dropped connections are retried one by one against hard obstacles.
+6. Via reduction:
+   - *Renegotiation*: every connection that uses vias negotiates again with 2.5× the via cost, starting from a
+     high present factor so the others move out of the way. The best nearly-feasible state (≤ 5 conflicts) is
+     finished with a short normal-cost negotiation of only the conflicting connections, then repaired. It is
+     kept only if every connection is still routed and it has fewer vias. If 2.5× fails, 1.6× is tried.
+   - *Via removal*: connections with vias are rerouted in groups with a very high via cost against hard
+     obstacles. A new path is kept only if it has fewer vias, is ≤ 1.6× as long and conflicts with nothing.
 
 Clearance thresholds between grid cells are exact. Diagonal segments sample with ≈2 µm error, covered by a
 5 µm margin around pads. Every result below was checked with KiCad DRC after SES import.
@@ -59,13 +70,14 @@ Clearance thresholds between grid cells are exact. Diagonal segments sample with
 See `bench/`: `bench/prep.py` makes an unrouted copy + DSN of a board (copy the `.kicad_pcb` and `.kicad_pro`
 into `bench/<name>/` first), `bench/run.sh <name>` runs both routers and the KiCad DRC (set `FASTROUTE` to the
 fastroute binary). The boards themselves are not in the repository. Results are in `bench/RESULTS.md`: on four real 2-layer boards it was 1–20× faster than
-fastroute (private board: 15 s vs 300 s), with no routing DRC errors, similar completion and 1.2–1.8× more vias.
+fastroute, with no routing DRC errors and similar or better completion. On a private 276-connection test board: 276/276
+in 25–28 s per try (fastroute 275/276 in 218 s), 182 vias vs 151, same track length.
 
 ## Limits (prototype)
 
 - Two copper layers only. One width per net class, no neck-down, no diff pairs or length tuning.
-- Multi-pin nets are routed as independent MST pad-to-pad connections (no Steiner sharing), so it places more
-  vias than fastroute (~1.7× on private board).
+- Multi-pin nets are routed as MST pad-to-pad connections. Even after the via phases it places ~1.2× the
+  vias of fastroute on the private board.
 - No optimiser pass: the geometry is grid 0/45/90°, with more short segments than fastroute.
 - GND is routed with tracks if it is in the DSN, like fastroute.
 

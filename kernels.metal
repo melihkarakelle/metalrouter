@@ -22,6 +22,7 @@ struct Params {
     float viacost;
     float dirpen;   // penalty for non-preferred direction (layer0 horizontal, layer1 vertical)
     int nitems;
+    float bpen;     // cost factor of the second (bottom) layer
 };
 
 inline uint other_count(device const uint* m, int NW, int net) {
@@ -71,7 +72,7 @@ kernel void prep(device const Job* jobs [[buffer(0)]],
             float c = INF;
             if (!(lab < 0 || (lab > 0 && lab != lab1))) {
                 uint o = other_count(maskT + ((J.cls * 2 + l) * HW + gi) * P.NW, P.NW, J.net);
-                c = (1.0f + hist[l * HW + gi]) * (1.0f + P.pres * (float)o);
+                c = (1.0f + hist[l * HW + gi]) * (1.0f + P.pres * (float)o) * (l ? P.bpen : 1.0f);
             }
             cost[li + l * A] = c;
             bool src = padIn[l * HW + gi] == J.src + 1;
@@ -256,7 +257,7 @@ kernel void backtrace(device Job* jobs [[buffer(0)]],
     device const float* D = dist + J.off * 2;
     device const float* C = cost + J.off * 3;
     float best = INF; int bl = 0, bx = 0, by = 0;
-    uint t0 = toff[J.dst], t1 = toff[J.dst + 1];
+    uint t0 = toff[j], t1 = toff[j + 1];   // per-job target cells (pads and/or own-net tree)
     for (uint q = t0; q < t1; q++) {
         uint e = tcells[q];
         int l = e >> 31, gx = e & 0xffff, gy = (e >> 16) & 0x7fff;

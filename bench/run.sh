@@ -17,7 +17,7 @@ if [ "$WHAT" != metalrouter ]; then
 fi
 if [ "$WHAT" != fastroute ]; then
   /usr/bin/time -p ../../.venv/bin/python ../../metalrouter.py -de board.dsn -do metalrouter.ses \
-    --edge-clearance "$EDGE" --via-cost 80 --dir-penalty 0.3 --report metalrouter.json > metalrouter.log 2>&1
+    --edge-clearance "$EDGE" --report metalrouter.json > metalrouter.log 2>&1
   echo "metalrouter: $(grep '^real' metalrouter.log) s | $(grep '^total' metalrouter.log)"
   $KPY ../verify.py "$PCB" metalrouter.ses routed_metalrouter.kicad_pcb 2>/dev/null | tail -1
 fi

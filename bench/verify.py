@@ -13,9 +13,7 @@ import pcbnew
 
 src, ses, out = sys.argv[1:4]
 b = pcbnew.LoadBoard(src)
-for t in list(b.GetTracks()):
-    if t.GetClass() == 'PCB_TRACK':
-        b.Remove(t)
+# ImportSpecctraSES replaces every track and via on the board
 ok = pcbnew.ImportSpecctraSES(b, ses)
 if not ok:
     sys.exit('SES import failed')

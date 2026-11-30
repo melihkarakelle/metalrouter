@@ -3,7 +3,7 @@
 Same DSN for both routers, exported from an unrouted copy of each board (tracks and copper pours removed,
 GND thermal vias kept): `bench/prep.py`. fastroute 0.1.13 runs with the usual flags
 (`--max-time=300 --no-neckdown-classes=kicad_default,Power --multi-start=8`). metalrouter runs with
-`--via-cost 80 --dir-penalty 0.3`. Both SES files were imported into KiCad 10 and checked with `kicad-cli pcb drc`
+the settings of that day (`--via-cost 80 --dir-penalty 0.3`, no via phases). Both SES files were imported into KiCad 10 and checked with `kicad-cli pcb drc`
 (`bench/verify.py`). GND is left to the pours in both cases, so GND "unconnected" items are not counted.
 
 | board | router | time | unrouted (non-GND) | routing DRC errors | vias | track length |
@@ -32,3 +32,20 @@ fastroute's `track_width` errors are neck-downs below the board's 0.127 mm minim
 ## Run variance
 
 private board with seeds 1–3: 274, 271, 274 of 276 connections. Small boards are stable.
+
+## Via reduction (later the same day)
+
+Version with the via phases (renegotiation + via removal, `--via-cost 200`, `--tries 3`). Board: the current
+private 276-connection test board, same DSN for both routers.
+
+| router | time | connections | routed vias* | track length | routing DRC errors |
+|---|---|---|---|---|---|
+| fastroute 0.1.13 | 218 s | 275/276 | 151 | 2322 mm | 0 |
+| MetalRouter before the via phases | 6.5–11 s per try | 273–276 | 270–300 | 2340–2390 mm | 0 |
+| MetalRouter with via phases, 3 tries | 79 s (25–28 s per try) | **276/276** (all 3 tries) | **182** (best), 203, 240 | **2314 mm** | 0 |
+
+\* without the 9 fixed GND vias, which are in both results.
+
+Small boards with the via phases (1 try each): AltiLoc_433_LORA 60 → 52 vias (KiCad count), SkyLink_24
+139 → 131, AltiLoc_433_LORA_2Way 90 → 89. An older, harder revision of the private board: 3 tries gave 273–274/276
+with 201–253 vias. Completion on that DSN varies by seed.
