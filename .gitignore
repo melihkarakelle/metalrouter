@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+# board data (private designs) and router output
+*.dsn
+*.ses
+*.kicad_*
+*.log
+bench/*/

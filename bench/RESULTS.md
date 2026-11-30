@@ -1,0 +1,34 @@
+# metalrouter vs fastroute (2026-11-30, Mac with M4, 10 cores)
+
+Same DSN for both routers, exported from an unrouted copy of each board (tracks and copper pours removed,
+GND thermal vias kept): `bench/prep.py`. fastroute 0.1.13 runs with the usual flags
+(`--max-time=300 --no-neckdown-classes=kicad_default,Power --multi-start=8`). metalrouter runs with
+`--via-cost 80 --dir-penalty 0.3`. Both SES files were imported into KiCad 10 and checked with `kicad-cli pcb drc`
+(`bench/verify.py`). GND is left to the pours in both cases, so GND "unconnected" items are not counted.
+
+| board | router | time | unrouted (non-GND) | routing DRC errors | vias | track length |
+|---|---|---|---|---|---|---|
+| AltiLoc_433_LORA (79 conn.) | fastroute | 6.2 s | 1 | 1 short, 32 track width, 1 mask bridge | 40 | 202 mm |
+| | MetalRouter | **1.3 s** | 1 | **0** | 60 | 256 mm |
+| AltiLoc_433_LORA_2Way (94) | fastroute | **2.2 s** | **0** | 25 track width | 65 | 246 mm |
+| | MetalRouter | 2.4 s | 3 | **0** | 90 | 307 mm |
+| SkyLink_24 (118) | fastroute | 28.5 s | 3 | 1 track width | 116 | 420 mm |
+| | MetalRouter | **1.2 s** | **0** | **0** | 139 | 502 mm |
+| private board (276) | fastroute | 300 s (time limit) | 2 | 2 track width | 183 | 2563 mm |
+| | MetalRouter | **13–17 s** | 1–4 (varies by run) | **0** | 300–330 | 2440–2550 mm |
+
+Not counted as routing errors: courtyard overlaps, connector / antenna pads at the board edge
+(`copper_edge_clearance`), thermal-relief warnings. These are the same in both results and come from placement.
+
+fastroute's `track_width` errors are neck-downs below the board's 0.127 mm minimum.
+
+## What the GPU time goes into (private board)
+
+- Grid build (python/numpy) ≈ 1.2 s, Metal compile ≈ 0.1 s.
+- First iteration, all 276 connections in parallel: ≈ 0.2 s (16 sweeps over 11 M region cells).
+- Every later iteration reroutes 5–100 connections: 0.05–0.4 s. Most of the time goes into the tail, where a few
+  connections at the QFN fan-out keep negotiating.
+
+## Run variance
+
+private board with seeds 1–3: 274, 271, 274 of 276 connections. Small boards are stable.
