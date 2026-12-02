@@ -4,9 +4,27 @@ A grid-based, negotiated-congestion (PathFinder) router for KiCad boards with 2�
 Metal compute kernels on the Mac's GPU. It reads the same Specctra `.dsn` that fastroute/Freerouting read
 and writes a `.ses` that KiCad imports.
 
-Started 2026-11-30 as an experiment: would an M4 GPU route faster than
-[fastroute](https://github.com/parisxmas/fastroute) on the CPU? This is an independent implementation; no
-fastroute/Freerouting code is used.
+## Why it exists
+
+I use Baris Akin's **[fastroute](https://github.com/parisxmas/fastroute)** to autoroute my KiCad boards: a fast
+Rust port of Freerouting that is much quicker than the Java original. It routes on the CPU, and on dense boards a
+run still took minutes. That made me ask whether the GPU in an Apple Silicon Mac could do the search part of
+routing in parallel. MetalRouter is the answer I built (2026-11-30): inspired by fastroute and benchmarked against
+it on the same boards, but a different algorithm and an independent implementation (no fastroute or
+Freerouting code).
+
+What runs in parallel:
+
+- **All connections of an iteration at once.** Each PathFinder iteration routes every connection that needs
+  (re)routing in one GPU dispatch: each connection gets its own search region, and the shortest-path sweeps of all
+  regions run side by side on the GPU.
+- **Inside each search.** A row of a region is solved by one SIMD-group as a (min,+) prefix scan; columns run
+  32 per SIMD-group with the previous row kept in registers. Congestion stamping and conflict detection are
+  kernels over the whole grid too.
+- The CPU only builds the grid, picks which connections to reroute and writes the result.
+
+fastroute is parallel in a different way: its autorouter and optimizer passes run on several CPU cores, and
+`--multi-start` reruns the autorouter with shuffled orders in parallel.
 
 ## KiCad plugin
 
@@ -78,13 +96,42 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 Clearance thresholds between grid cells are exact. Diagonal segments sample with ≈2 µm error, covered by a
 5 µm margin around pads. Every result below was checked with KiCad DRC after SES import.
 
-## Results
+## MetalRouter vs fastroute
 
-See `bench/`: `bench/prep.py` makes an unrouted copy + DSN of a board (copy the `.kicad_pcb` and `.kicad_pro`
-into `bench/<name>/` first), `bench/run.sh <name>` runs both routers and the KiCad DRC (set `FASTROUTE` to the
-fastroute binary). The boards themselves are not in the repository. Results are in `bench/RESULTS.md`: on four real 2-layer boards it was 1–20× faster than
-fastroute, with no routing DRC errors and similar or better completion. On a private 276-connection test board: 276/276
-in 25–28 s per try (fastroute 275/276 in 218 s), 182 vias vs 151, same track length.
+Same Specctra DSN for both routers, both results imported into KiCad 10 and checked with KiCad's DRC
+(`bench/`). Mac with an M4 (10 CPU cores, 10 GPU cores), fastroute 0.1.13 with
+`--max-time=300 --no-neckdown-classes=kicad_default,Power --multi-start=8`. The boards are my own designs and
+are not in the repository.
+
+**2-layer boards, first prototype** (no via reduction yet):
+
+| Board | fastroute | MetalRouter | Speed-up |
+|---|---|---|---|
+| 79 connections | 6.2 s, 1 unrouted, 40 vias, 34 routing DRC errors¹ | **1.3 s**, 1 unrouted, 60 vias, **0 errors** | 4.8× |
+| 94 connections | **2.2 s, 0 unrouted**, 65 vias, 25 errors¹ | 2.4 s, 3 unrouted, 90 vias, **0 errors** | 0.9× |
+| 118 connections | 28.5 s, 3 unrouted, 116 vias, 1 error¹ | **1.2 s, 0 unrouted**, 139 vias, **0 errors** | 24× |
+| 276 connections | 300 s (time limit), 2 unrouted, 183 vias, 2 errors¹ | **13–17 s**, 1–4 unrouted, 300–330 vias, **0 errors** | ~20× |
+
+**Current version** (via renegotiation and via removal, best of 3 tries):
+
+| Board | fastroute | MetalRouter | Speed-up |
+|---|---|---|---|
+| 2 layers, 276 connections | 218 s, 275/276, 151 vias², 2322 mm | **79 s (25–28 s per try), 276/276**, 182 vias², **2314 mm** | 2.8× (8× per try) |
+| 4 layers, inner GND plane, 272 connections | 344 s, all routed, **144 vias**², **2143 mm** | **152 s (44–59 s per try), 272/272**, 149 vias², 2167 mm | 2.3× (6–8× per try) |
+
+Both results of the current version: 0 routing DRC errors, 0 unconnected items after the zone refill.
+
+¹ fastroute's errors are almost all `track_width`: neck-downs below the board's 0.127 mm minimum with the flags
+above. ² Without 9 fixed GND vias that are in both results.
+
+In short: one MetalRouter try is 6–25× faster than a fastroute run on the larger boards, and after the via work
+the results are close (3–21 % more vias, same completion, about the same track length). fastroute is the more
+complete router: it has an optimizer, neck-down, differential pairs, length matching and controlled impedance,
+which MetalRouter does not. Full tables, run-to-run variance and where the GPU time goes: `bench/RESULTS.md`.
+
+Reproduce: `bench/prep.py` makes an unrouted copy + DSN of a board (copy the `.kicad_pcb` and `.kicad_pro` into
+`bench/<name>/` first), `bench/run.sh <name>` runs both routers and the KiCad DRC (set `FASTROUTE` to the
+fastroute binary).
 
 ## Limits (prototype)
 
