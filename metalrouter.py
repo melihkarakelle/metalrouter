@@ -754,6 +754,17 @@ class Router:
                                   base_vc=viacost)
         if via_passes:
             self.optimize_vias(via_passes, dirpen, rng)
+        # A connection may end on a lower-level track of its net (shared plane vias, Steiner). If a later
+        # pass rerouted that track, the end now hangs in the air: drop such connections and re-add them.
+        for _ in range(3):
+            before = sum(p is None for p in self.paths)
+            for net in {j['net'] for j in self.jobs}:
+                self._drop_orphans(net)
+            if sum(p is None for p in self.paths) == before:
+                break
+            self.restamp(set(range(len(self.d.nets))))
+            _, readded = self._repair(viacost, dirpen)
+            self.log(f'orphan check: re-added {readded} connections')
         self.t_route = time.time() - t0
         self.iter_log = hist_it
         unrouted = [ji for ji in range(nj) if self.paths[ji] is None]
@@ -831,6 +842,7 @@ def main():
     ap.add_argument('--bottom-cost', type=float, default=1.0,
                     help='cost factor of tracks on the second layer (>1 keeps tracks on top)')
     ap.add_argument('--no-via-opt', action='store_true', help='skip the via-removal passes')
+    ap.add_argument('--no-reneg', action='store_true', help='skip via renegotiation (quick estimate runs)')
     ap.add_argument('--steiner', action='store_true',
                     help='experimental: join multi-pin nets to their own routed tree')
     ap.add_argument('--report')
@@ -845,7 +857,8 @@ def main():
         if t:
             r.reset()
         un = r.route(iters=a.iters, viacost=a.via_cost, dirpen=a.dir_penalty, tmax=a.max_time,
-                     seed=a.seed + t, via_passes=() if a.no_via_opt else (600, 1500, 3000))
+                     seed=a.seed + t, via_passes=() if a.no_via_opt else (600, 1500, 3000),
+                     renegotiate=not a.no_reneg)
         key = (len(un), sum(Router._nvias(p) for p in r.paths))
         if a.tries > 1:
             print(f'try {t + 1}/{a.tries} (seed {a.seed + t}): {len(r.jobs) - key[0]}/{len(r.jobs)} '

@@ -18,3 +18,7 @@ for z in list(b.Zones()):
 pcbnew.SaveBoard('unrouted.kicad_pcb', b)
 pcbnew.ExportSpecctraDSN(b, 'board.dsn')
 print('tracks left', len(b.GetTracks()))
+
+import os as _os, sys as _sys
+_sys.stdout.flush(); _sys.stderr.flush()
+_os._exit(0)   # pcbnew segfaults during interpreter teardown (macOS crash dialog)

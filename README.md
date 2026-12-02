@@ -8,6 +8,13 @@ Started 2026-11-30 as an experiment: would an M4 GPU route faster than
 [fastroute](https://github.com/parisxmas/fastroute) on the CPU? This is an independent implementation; no
 fastroute/Freerouting code is used.
 
+## KiCad plugin
+
+Route straight from the PCB editor: **[kicad/README.md](kicad/README.md)**. Download
+`MetalRouter-kicad-<version>.zip` from the [releases](https://github.com/melihkarakelle/metalrouter/releases)
+and install it with KiCad's **Plugin and Content Manager → Install from File…**; it shows up under
+**Tools → External Plugins → MetalRouter**.
+
 ## Install (macOS, Apple Silicon)
 
 ```bash
@@ -26,7 +33,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 - `--tries N` routes N times with different seeds (the GPU sweeps are not deterministic, completion and via
   count vary from run to run) and keeps the best result: fewest unrouted, then fewest vias. Each try is
   ~25–40 s on a 276-connection board.
-- `--via-cost` (default 200, in grid cells ≈ 10 mm of track). `--no-via-opt` skips the via phases below.
+- `--via-cost` (default 200, in grid cells ≈ 10 mm of track). `--no-via-opt` skips the via phases below,
+  `--no-reneg` skips the via renegotiation (a quick estimate: ~2.5 s instead of ~15 s on a 4-layer board).
 - `--plane-share R` (µm, default 4000): spacing of the plane-via hierarchy above. 0 = one via per pad.
 - `--steiner` (experimental, off): a connection may end on a lower-level track of its own net.
 - Export the DSN / import the SES with pcbnew as for fastroute. **The SES import replaces every track and via
@@ -94,6 +102,9 @@ Baris Akin, a fast Rust port of the [Freerouting](https://github.com/freerouting
 (GPL-3.0). fastroute set the bar for this project: its DSN/SES workflow with KiCad, its command-line options
 and its benchmark-driven development were the model here. All comparisons in `bench/RESULTS.md` are against
 fastroute 0.1.13.
+
+The KiCad plugin in `kicad/` follows the structure of the fastroute KiCad plugin (PCM package, options
+dialog, progress window, headless `route_cli.py`); its code is new.
 
 MetalRouter shares no code with fastroute or Freerouting. The grid PathFinder approach follows
 McMurchie & Ebeling, "PathFinder: A Negotiation-Based Performance-Driven Router for FPGAs" (1995).

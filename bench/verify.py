@@ -37,3 +37,7 @@ non_gnd = sum(v for k, v in unc_nets.items() if 'GND' not in k)
 print(json.dumps(dict(tracks=len(tracks), vias=len(vias), length_mm=round(length, 1),
                       violations=dict(cnt), unconnected=len(unc), unconnected_non_gnd=non_gnd,
                       unconnected_nets=dict(unc_nets))))
+
+import os as _os, sys as _sys
+_sys.stdout.flush(); _sys.stderr.flush()
+_os._exit(0)   # pcbnew segfaults during interpreter teardown (macOS crash dialog)

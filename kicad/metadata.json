@@ -1,0 +1,36 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v1",
+  "name": "MetalRouter",
+  "description": "GPU autorouter for KiCad on Apple Silicon Macs (Metal)",
+  "description_full": "Autoroutes the board on the Mac GPU with MetalRouter, a grid PathFinder (negotiated congestion) router written as Metal compute kernels.\nUses KiCad's Specctra exchange: exports the board, routes 2-8 copper layers (inner zones covering most of the board become plane layers that pads reach with vias), imports the result and refills the zones. Several tries with different seeds; the result with the fewest unrouted connections, then the fewest vias, is kept.\nmacOS only. The router runs in its own Python environment (numpy + PyObjC Metal), which the plugin can create on first use.\nPlugin structure modelled on the fastroute KiCad plugin by Baris Akin.",
+  "identifier": "com.github.melihkarakelle.metalrouter",
+  "type": "plugin",
+  "author": {
+    "name": "Melih Karakelle",
+    "contact": {
+      "web": "https://github.com/melihkarakelle/metalrouter"
+    }
+  },
+  "license": "MIT",
+  "resources": {
+    "homepage": "https://github.com/melihkarakelle/metalrouter",
+    "repository": "https://github.com/melihkarakelle/metalrouter"
+  },
+  "tags": [
+    "autorouter",
+    "routing",
+    "gpu",
+    "metal",
+    "specctra"
+  ],
+  "versions": [
+    {
+      "version": "0.1.0",
+      "status": "testing",
+      "kicad_version": "8.0",
+      "platforms": [
+        "macos"
+      ]
+    }
+  ]
+}
